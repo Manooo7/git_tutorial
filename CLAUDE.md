@@ -79,7 +79,7 @@ report it) and `theta_hist`/`ops_hist` (per-step parameters, for post-analysis).
 
 ---------------------------------------------------------------------------------------------------
 
-## 2. The algorithm — step by step, with equations and code
+## 2. The algorithm — step by step, with equations and code H
 
 The code implements **projected Variational Quantum Dynamics (pVQD)** [Barison, Vicentini & Carleo,
 Quantum 5, 512 (2021)] with **adaptive (ADAPT-style) operator growth** using TETRIS disjoint-support

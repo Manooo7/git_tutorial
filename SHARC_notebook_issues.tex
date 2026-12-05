@@ -1,0 +1,392 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\Hds}{H_{ds}}
+\newcommand{\Hdi}{H_{di}}
+\newcommand{\He}{H_{e}}
+\newcommand{\Hp}{H'_{d}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\setlist{itemsep=2pt,topsep=3pt}
+
+\title{What is wrong with \texttt{SHARC\_Adaptive\_pVQD\_LiH\_driven\_noisy\_new.ipynb}\\[4pt]
+\large A review of the physics, the numerics and the reported results}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+The notebook implements SHARC-enabled adaptive pVQD for LiH (6 qubits, Jordan--Wigner, block spin
+ordering) under a time-dependent drive. It also reads out observables on a Qiskit fake IBM device.
+
+The building blocks are mostly correct: Hamiltonian, propagators, parameter-shift gradients and the
+exact reference. The \emph{study built from them}, however, does not test what it claims to test.
+
+\begin{enumerate}[label=(\roman*)]
+  \item The drive $0.3\sin(t)\,X_0$ is not a physical field coupling and does not conserve the
+        electron number. Up to $29\%$ of the population is moved into the one-electron (cation)
+        sector.
+  \item This drive is always kept exactly and it dominates the dynamics. Dropping \emph{every} static
+        off-diagonal term still gives $F=0.920$, so the problem cannot tell the $c_0$ values apart.
+  \item The results table ranks the methods by observables measured on the noisy device. That ranks
+        \emph{circuit depth}, not accuracy, and gives the exact reverse of the ranking by true
+        fidelity.
+  \item The ``noisy'' estimator silently ignores read-out error.
+  \item Several smaller issues: a local-cost tolerance that is looser than it looks, an
+        under-determined first $\Hp$ fit, and a device layout that is not fixed.
+\end{enumerate}
+
+\noindent
+Every number below was recomputed from the notebook's own Hamiltonian
+(\code{LIH\_TERMS}) or copied from its stored outputs.
+\end{abstract}
+
+%==================================================================================================
+\section{What the notebook does}
+
+Static Hamiltonian: LiH, STO-3G, $R=1.595$\,\AA. Qiskit Nature \code{FreezeCoreTransformer} with
+\code{remove\_orbitals=[3,4]} gives 3 spatial orbitals with $(1\alpha,1\beta)$ electrons. The
+Jordan--Wigner map then gives
+\begin{equation}
+  H_{\rm static}=\sum_{i=1}^{118}c_iP_i ,\qquad P_i\in\{I,X,Y,Z\}^{\otimes 6}.
+\end{equation}
+There are 22 diagonal strings and 96 off-diagonal strings. Hartree--Fock occupies qubits 0 and 3.
+The drive is
+\begin{equation}
+  H(t)=H_{\rm static}+A\sin(t)\,X_0,\qquad A=0.3\ \mathrm{Ha}.
+  \label{eq:drive}
+\end{equation}
+
+SHARC splits the static part with a fixed threshold $c_0\in\{0.04,0.02,0.01,0.005\}$:
+\begin{equation}
+  H_{\rm static}=\He+\Hds+\Hdi ,
+\end{equation}
+where $\He$ holds the $I/Z$ strings, $\Hds$ the off-diagonal strings with $|c|\ge c_0$, and $\Hdi$
+the off-diagonal strings with $|c|<c_0$. The term $\Hdi$ is replaced by a fitted diagonal operator
+$\Hp$, and the propagator for one step is
+\begin{equation}
+  U_{\rm SHARC}=e^{-i(\He+\Hp)\Delta t/2}\,S_2\!\big[\Hds+A\sin(t_{\rm mid})X_0\big]\,
+  e^{-i(\He+\Hp)\Delta t/2}.
+\end{equation}
+
+Adaptive pVQD minimises the \emph{local} cost
+\begin{equation}
+  I_{L}=1-\frac1N\sum_{k=1}^{N}\langle\phi|\,(|0\rangle\langle0|)_k\,|\phi\rangle,\qquad
+  |\phi\rangle=V(\theta)^\dagger U^\dagger V(\theta+d\theta)|0\rangle .
+\end{equation}
+It uses Adam and grows the ansatz with greedy disjoint-support layers until
+$1-I_L\ge 0.99999$. The reported run uses \code{NOISE\_SCOPE="observables"}: the optimisation is
+ideal, and the recorded observables and energies are evaluated on \code{FakeCasablancaV2} through an
+Aer density-matrix estimator.
+
+%==================================================================================================
+\section{Summary of the issues}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}c L c L@{}}
+\toprule
+\# & Issue & Severity & Consequence \\
+\midrule
+1 & Drive $X_0=a_0+a_0^\dagger$ breaks particle number & critical &
+    the dynamics is mostly ionisation; ``occupations'' and energies mix $N=1$ and $N=2$ \\
+2 & The exactly-kept drive dominates the dynamics & critical &
+    the test cannot discriminate between $c_0$ values; SHARC looks far better than it is \\
+3 & Methods ranked by \emph{noisy} observables & critical &
+    the ranking is the exact reverse of the accuracy ranking \\
+4 & Exact Aer estimator ignores read-out error & major &
+    ``noisy'' results understate device noise \\
+5 & \code{"observables"} scope learns noiselessly & major &
+    says nothing about whether the algorithm works on a noisy device \\
+6 & Tolerance applied to the local cost; mixed with the global fidelity & moderate &
+    true per-step error up to $6\times$ larger than the tolerance suggests \\
+7 & $\Hp$ fit: first fit has one sample; $\Hp$ is diagonal & moderate &
+    the refinement carries little or no information about the dynamics \\
+8 & No fixed layout; CX comparison without an accuracy column & minor &
+    noise changes between steps; cost comparison is misleading \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%==================================================================================================
+\section{The issues in detail}
+
+\subsection{Issue 1 --- the drive does not conserve electron number}
+
+In the Jordan--Wigner mapping used by Qiskit Nature, mode 0 has no parity string, so
+\begin{equation}
+  a_0=\tfrac12(X_0+iY_0),\qquad X_0=a_0+a_0^\dagger .
+\end{equation}
+The drive therefore \emph{removes or adds} an $\alpha$ electron in the lowest active orbital. It does
+not commute with $\hat N=\sum_q(1-Z_q)/2$:
+\begin{equation}
+  [H_{\rm static},\hat N]=0\ \ (\text{checked: }3\times10^{-18}),\qquad
+  \|[X_0,\hat N]\|=1 .
+\end{equation}
+
+\paragraph{Evidence.} The exact driven evolution of the notebook (midpoint rule, 200 sub-steps,
+$t\le4$) gives:
+\begin{itemize}
+  \item the population leaving $|\mathrm{HF}\rangle$ reaches $35.5\%$ (the notebook prints 0.3552);
+  \item of this, up to $\mathbf{29.2\%}$ is in the $N=1$ sector (the cation), with a maximum
+        outside $N=2$ of $30.1\%$ at $t=3.1$;
+  \item $\langle\hat N\rangle$ falls from $2$ to $1.717$. At $t=4$, $\langle N_\alpha\rangle=0.777$
+        while $\langle N_\beta\rangle=1.000$, so $S_z$ is broken as well;
+  \item without the drive, only $7.1\%$ ever leaves $|\mathrm{HF}\rangle$.
+\end{itemize}
+
+\paragraph{Why it matters.}
+\begin{itemize}
+  \item A real electric field couples through the dipole operator
+        $\hat\mu=-\sum_{pq\sigma}\mathbf r_{pq}a^\dagger_{p\sigma}a_{q\sigma}$, which conserves
+        $N$ and $S_z$.
+  \item With $X_0$, the observables $\langle Z_0\rangle$, $\langle Z_1\rangle$ and
+        $\langle Z_0Z_3\rangle$ are no longer orbital occupations of the neutral molecule.
+  \item $\langle H(t)\rangle$ averages energies of LiH and LiH$^+$.
+  \item The ``35\% dynamics'' is mostly an artificial ionisation channel.
+\end{itemize}
+
+\noindent
+The amplitude $0.3$\,Ha is also not an intensity: it multiplies a dimensionless Pauli operator, not
+a dipole moment. The frequency $\omega=1$\,Ha is not tied to any transition of the molecule.
+
+\paragraph{Fix.} Use $V(t)=-\hat\mu_zE_0\sin(\omega t)$ with $\hat\mu_z$ from the MO dipole
+integrals (PySCF \code{int1e\_r}). Choose $\omega$ on a dipole-allowed transition and $E_0$ in
+atomic units. This is what \code{driven\_sharc.py} now does: for H$_2$,
+$\hat R_z=-0.4639\,(X_0X_1+Y_0Y_1+X_2X_3+Y_2Y_3)$, which conserves $N$.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 2 --- the test problem cannot discriminate between the $c_0$ values}
+
+The off-diagonal drive is always placed in $\Hds$ and propagated exactly, whatever $c_0$ is. Because
+the drive dominates the dynamics (Issue 1), the static couplings that SHARC truncates matter little.
+
+\paragraph{Evidence.} We propagated the notebook's $H(t)$ exactly but kept only
+$\He+A\sin(t)X_0$, i.e.\ dropped \emph{all} 96 static off-diagonal strings and set $\Hp=0$.
+Compared with the exact state:
+\begin{equation}
+  \min_{t\le4}F=0.9202,\qquad F(t=4)=0.9203 .
+\end{equation}
+The notebook's $c_0=0.04$ run has \emph{no} static strings in $\Hds$ (its $\Hds$ is empty), and its
+minimum state fidelity is $0.9168$. That is the value of this ``no static coupling'' propagator,
+within the variational error.
+
+\paragraph{Why it matters.} A fidelity of $0.92$ for $c_0=0.04$ looks like successful compression,
+but it only says that the static Hamiltonian barely contributes to this driven problem. The SHARC
+truncation is not tested.
+
+\paragraph{Fix.} Test SHARC where the truncated terms carry the physics:
+\begin{itemize}
+  \item a quench without drive (as in \code{CLAUDE.md} \S5); or
+  \item a weak, $N$-conserving dipole drive on resonance.
+\end{itemize}
+Always report the propagator-only fidelity (no variational step) for each $c_0$.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 3 --- the results table ranks the methods in reverse order of accuracy}
+
+The final table mixes two kinds of quantity. With \code{NOISE\_SCOPE="observables"}, \code{obs} and
+\code{energy} are evaluated by \code{record\_estimator}, i.e.\ on the noisy fake device.
+\code{state\_fidelity}, in contrast, is the ideal fidelity of the learned state. The notebook's own
+outputs are:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+method & \#$\theta$ & obs MAE (noisy) & energy MAE (noisy) & min state $F$ (ideal) & min device $F$\\
+\midrule
+full $H$             & 34 & 0.213 & 0.353 Ha & \textbf{0.986} & 0.174\\
+SHARC $c_0=0.005$    & 34 & 0.233 & 0.390 Ha & 0.986 & 0.142\\
+SHARC $c_0=0.01$     & 22 & 0.131 & 0.255 Ha & 0.973 & 0.300\\
+SHARC $c_0=0.02$     & 20 & 0.124 & 0.243 Ha & 0.971 & 0.369\\
+SHARC $c_0=0.04$     &  6 & \textbf{0.052} & \textbf{0.043 Ha} & 0.917 & \textbf{0.787}\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent
+By ideal fidelity, the order is full $H\approx c_0{=}0.005 > 0.01 > 0.02 > 0.04$. By the noisy errors
+it is exactly the opposite.
+
+\paragraph{Reason.} The noisy error is set by the depth of the state-preparation circuit.
+\begin{itemize}
+  \item $c_0=0.04$ ends with 6 parameters. Its state circuit is shallow, so the device state stays
+        close to the ideal one (device $F=0.79$).
+  \item The full-$H$ ansatz has 34 parameters and is almost destroyed by noise (device $F=0.17$).
+\end{itemize}
+The noisy MAE therefore rewards the \emph{least accurate} algorithm. An energy error of
+$0.35$--$0.39$\,Ha for the accurate methods is larger than the whole energy range of the dynamics,
+so the noisy energies carry no information about the algorithm.
+
+\paragraph{Fix.} Report two separate quantities and never rank algorithms by the second:
+\begin{enumerate}[label=(\alph*)]
+  \item the learned parameters evaluated noiselessly ($\theta$-fidelity, $\theta$-observables),
+        which measure the \emph{algorithm};
+  \item the device-state observables, which measure \emph{hardware readiness}.
+\end{enumerate}
+The new code records both: \code{fid\_exact\_params}, \code{E\_par} and \code{n\_su\_par} versus
+\code{fid\_exact}, \code{E} and \code{E\_romit}.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 4 --- the ``noisy'' estimator ignores read-out error}
+
+\code{NoisyEstimator} uses \code{qiskit\_aer.primitives.EstimatorV2} with
+\code{default\_precision=0}. The expectation value is then $\mathrm{Tr}(\rho O)$ of the saved density
+matrix. The read-out errors in \code{NoiseModel.from\_backend} act only on \code{measure}
+instructions, which this path never executes.
+
+\paragraph{Evidence.} We prepared $|\mathrm{HF}\rangle$ (two $X$ gates, no CX) on
+\code{FakeCasablancaV2} with the notebook's settings:
+\begin{equation}
+  \langle Z_0\rangle_{\rm estimator}=-0.99916 .
+\end{equation}
+This is the $X$-gate error alone. With the qubit's read-out error of $1.97\%$, a measurement would
+give $\approx(1-2\cdot0.0197)(-0.99916)\approx-0.96$.
+
+\paragraph{Fix.} Either apply the device's assignment matrices to the computed probabilities, or
+sample with \code{measure}. \code{qiskit\_backend.py} applies the asymmetric read-out operator
+analytically: $\big[(e_1-e_0)I+(1-e_0-e_1)P_q\big]$ per measured qubit.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 5 --- the reported ``noisy'' run does not test noisy learning}
+
+With \code{NOISE\_SCOPE="observables"}, the overlap circuits, gradients and pool scoring are all
+ideal. Only the final read-out of each step is noisy. The run therefore shows how noisy the
+\emph{preparation} of an ideally learned state is. It does not show whether the algorithm can
+\emph{learn} on a device.
+
+\code{NOISE\_SCOPE="full"} does test learning, but its stopping rule cannot work. The noisy local
+fidelity has a floor of $\approx0.6$--$0.8$, far below $0.99999$, so every step adds the maximum
+number of layers allowed. In our driven-H$_2$ runs with the same logic on \code{FakeManilaV2}, the
+ansatz grew to 65 parameters (full $H$) and 94 parameters (SHARC) in 30 steps. With noise removed,
+the learned parameters gave wrong dynamics:
+\begin{itemize}
+  \item full $H$: $\langle n_{\sigma_u^*}\rangle$ reached $0.29$, while the exact value is $0.12$;
+  \item SHARC: $\langle n_{\sigma_u^*}\rangle$ stayed at $0.013$.
+\end{itemize}
+Gate noise biases each pVQD step by an amount that does not shrink with $\Delta t$
+(\code{CLAUDE.md} \S6.3-B).
+
+\paragraph{Fix.} Report \code{"full"} only together with a noise-floor estimate. Use an effective
+tolerance $\varepsilon_{\rm eff}=\max(\varepsilon,\text{floor}+k\sigma)$ and cap the number of
+parameters. Do not present noisy-learned dynamics as converged unless the 2-qubit error is
+$\lesssim3\times10^{-4}$.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 6 --- the tolerance applies to the local cost, not to the fidelity}
+
+For the all-zero projector $\Pi_G$ and the local projector $\Pi_L=\frac1N\sum_k(|0\rangle\langle0|)_k$,
+every non-zero bit string has at least one 1. Hence
+$\sum_k\big(1-(|0\rangle\langle0|)_k\big)\ge 1-\Pi_G\ge 1-(|0\rangle\langle0|)_k$, which gives
+\begin{equation}
+  I_L\le I_G\le N\,I_L .
+\end{equation}
+A local tolerance of $10^{-5}$ therefore allows a global step infidelity of up to
+$6\times10^{-5}$ for $N=6$.
+
+Errors add in Fubini--Study angle:
+$\Theta_{\rm final}\le\sum_n\arcsin\sqrt{I_{G,n}}$. Over 40 steps this gives
+\begin{equation}
+  \Theta\le 40\sqrt{6\times10^{-5}}=0.31\ \text{rad},\qquad F\ge\cos^2(0.31)=0.909 .
+\end{equation}
+This worst-case bound is consistent with the ideal minimum fidelities of 0.97--0.99.
+
+In addition, \code{one\_time\_step} measures the \emph{global} fidelity for the bare ansatz and the
+\emph{local} one after any growth. Both are compared with the same tolerance and used in the same
+stall check.
+
+\paragraph{Fix.} Choose the tolerance from the target accuracy,
+$\varepsilon\lesssim\big(\sqrt{\delta}/N_{\rm steps}\big)^2$, and divide by $N$ when the local cost
+is used. Use one cost consistently.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 7 --- the $\Hp$ refinement}
+
+\begin{enumerate}[label=(\alph*)]
+  \item \textbf{The first fit is under-determined.} At step 0 the ansatz has no parameters, and
+        \code{refine\_offdiagonal} sets \code{n\_samples = 1}. This gives one equation for
+        \code{n\_basis} unknowns (up to dozens of Z-shadows). The ridge solution is then the
+        minimum-norm interpolant, the reported residual of 0 is meaningless, and this $\Hp$ is used
+        for steps 0--4.
+  \item \textbf{A diagonal $\Hp$ cannot replace $\Hdi$ dynamically.} $\Hp$ commutes with every
+        computational-basis projector, so it only adds phases. It matches $\langle\Hdi\rangle$ near
+        the fitted state, but it reproduces none of the population transfer $\Hdi$ generates. We
+        measured this for LiH without drive (\code{CLAUDE.md} \S2.5): $F=0.871$ with refinement
+        versus $0.867$ without.
+  \item \textbf{For $c_0=0.04$ the fit is trivial.} The maximum fit residual over the whole run is
+        $1.65\times10^{-18}$, i.e.\ every fit was exact. With $N_{\rm samples}\ge3\,n_{\rm basis}$
+        this happens only if the targets $\langle\Hdi\rangle$ lie exactly in the span of the
+        features (for example, are all zero on the sampled states) or if the fit is
+        under-determined. Either way, the refinement adds no information about the dynamics.
+\end{enumerate}
+
+\paragraph{Fix.} Fit around a state that has already moved, or use at least
+$\max(24,3n_{\rm basis})$ samples from the start. Report $\Hp$ as an \emph{energy} correction, not a
+dynamics correction.
+
+%--------------------------------------------------------------------------------------------------
+\subsection{Issue 8 --- minor issues}
+\begin{itemize}
+  \item \textbf{The layout is not fixed.} \code{NoisyEstimator} transpiles every new circuit with
+        its own layout and routing search; there is no \code{initial\_layout}. As the ansatz grows,
+        circuits can land on different physical qubits, so the noise changes from step to step and
+        between the overlap and record circuits. Choose the layout once and freeze it.
+  \item \textbf{The cost table has no accuracy column.} It shows ``full $H$: 2132 CX'' versus
+        ``SHARC $c_0=0.04$: 60 CX'', but the 60-CX propagator has no static coupling at all
+        (Issue 2). Report the propagator-only fidelity next to the CX count.
+  \item \textbf{Run time.} Scoring the pool calls the estimator once per pool operator (about 220
+        calls per growth step). This is why the runs take 1--2\,h. Batching all candidates into one
+        estimator call, as \code{NoisyEvaluator.local\_fid\_many} does, removes most of this cost.
+\end{itemize}
+
+%==================================================================================================
+\section{What is correct}
+\begin{itemize}
+  \item \textbf{Hamiltonian.} The static LiH Hamiltonian is Hermitian and conserves $N$ and $S_z$.
+        Its ground state is $-7.881145$\,Ha, which matches CASCI for this active space.
+  \item \textbf{SHARC partition.} The partition and the \code{c0\_scan} counts are right.
+  \item \textbf{Propagator order.} The SHARC propagator is symmetric, with $e^{-iD\Delta t/2}$ around
+        an $S_2$ step, and therefore second order. This is better than the original library's
+        ``Strang'' step.
+  \item \textbf{Compiled propagator.} \code{compile\_propagator} gives the identical unitary, so it is
+        a valid speed-up.
+  \item \textbf{Gradients.} Parameter-shift gradients with generators $P/2$ are exact.
+  \item \textbf{Exact reference.} The midpoint-rule reference with 200 sub-steps is converged.
+  \item \textbf{Pool.} The pool contains both families of excitation strings, $T+T^\dagger$ and
+        $i(T-T^\dagger)$, as needed.
+\end{itemize}
+
+%==================================================================================================
+\section{What the new code changes}
+
+\code{driven\_sharc.py}, \code{run\_driven\_h2.py} and the notebook
+\code{Driven\_H2\_SHARC\_mean\_c0\_adaptive\_pVQD.ipynb} keep the adaptive logic of the original
+notebook. They fix the issues above as follows:
+\begin{itemize}
+  \item a physical, $N$-conserving dipole drive at a resonant frequency (Issue 1);
+  \item $c_0$ chosen automatically as the mean of the off-diagonal $|c|$, with or without the drive
+        terms, plus propagator-only fidelities (Issue 2);
+  \item learned-$\theta$ (noiseless) and device-state metrics recorded separately (Issue 3);
+  \item analytic asymmetric read-out (Issue 4);
+  \item the noisy learning loop actually run and its failure documented (Issue 5);
+  \item a fixed layout and batched candidate scoring (Issue 8).
+\end{itemize}
+
+The results are in \code{CLAUDE.md} \S8.
+\begin{itemize}
+  \item \textbf{Mean-$|c|$ over static terms only.} For H$_2$ this choice is trivial: all four
+        static couplings are equal, so nothing is truncated, and SHARC gives the same result as
+        full $H$ with half the CNOTs.
+  \item \textbf{Mean-$|c|$ including the drive.} This choice truncates the only static coupling
+        and visibly degrades the dynamics ($F=0.854$).
+\end{itemize}
+
+\end{document}
